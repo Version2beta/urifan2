@@ -174,9 +174,16 @@ func (d *dest) released(p *packet) {
 	p.unref()
 }
 
-// next returns the next packet to hand to urihandler, or false when the
-// destination failed or finished draining.
-func (d *dest) next() (*packet, bool) {
+// batchMax bounds one coalesced stream write.
+const batchMax = 64 << 10
+
+var batchPool = sync.Pool{New: func() any { b := make([]byte, batchMax); return &b }}
+
+// next returns the next packets to hand to urihandler, or false when the
+// destination failed or finished draining. Stream destinations take several
+// queued packets (up to batchMax bytes) so they can be written with one
+// write; packet boundaries are not encoded in streams.
+func (d *dest) next() ([]*packet, bool) {
 	for {
 		d.mu.Lock()
 		if d.failed {
@@ -184,12 +191,21 @@ func (d *dest) next() (*packet, bool) {
 			return nil, false
 		}
 		if len(d.pending) > 0 {
-			p := d.pending[0]
-			d.pending[0] = nil
-			d.pending = d.pending[1:]
-			d.inflight = append(d.inflight, p)
+			n, size := 1, len(d.pending[0].data)
+			if !d.datagram {
+				for n < len(d.pending) && size+len(d.pending[n].data) <= batchMax {
+					size += len(d.pending[n].data)
+					n++
+				}
+			}
+			batch := append([]*packet(nil), d.pending[:n]...)
+			for i := 0; i < n; i++ {
+				d.pending[i] = nil
+			}
+			d.pending = d.pending[n:]
+			d.inflight = append(d.inflight, batch...)
 			d.mu.Unlock()
-			return p, true
+			return batch, true
 		}
 		if d.draining {
 			d.mu.Unlock()
@@ -211,16 +227,37 @@ func (d *dest) next() (*packet, bool) {
 	}
 }
 
+// lease wraps a batch for urihandler. Packet references are held until the
+// lease is released, so accounting covers coalesced data too; the copy
+// buffer itself is a bounded transport allocation (see README).
+func (d *dest) lease(batch []*packet) *urihandler.Buffer {
+	if len(batch) == 1 {
+		p := batch[0]
+		return urihandler.NewBuffer(p.data, func() { d.released(p) })
+	}
+	bp := batchPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	for _, p := range batch {
+		buf = append(buf, p.data...)
+	}
+	return urihandler.NewBuffer(buf, func() {
+		for _, p := range batch {
+			d.released(p)
+		}
+		batchPool.Put(bp)
+	})
+}
+
 // run is the destination's writer goroutine.
 func (d *dest) run() {
 	defer close(d.done)
 	defer d.r.wg.Done()
 	for {
-		p, ok := d.next()
+		batch, ok := d.next()
 		if !ok {
 			break
 		}
-		buf := urihandler.NewBuffer(p.data, func() { d.released(p) })
+		buf := d.lease(batch)
 		if err := d.out.Send(d.ctx, buf); err != nil {
 			buf.Release() // a rejected Send leaves custody with us
 			if !d.isFailed() {

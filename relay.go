@@ -213,10 +213,18 @@ func (r *Relay) result() error {
 
 func (r *Relay) bufferSize() int { return max(r.cfg.PacketSize, 65536) }
 
+// streamSlots is the urihandler queue depth for stream destinations.
+const streamSlots = 4
+
 func (r *Relay) outputOptions(ep Endpoint) urihandler.Options {
 	// urihandler's queue pipelines writes; its slots are part of the
 	// destination's QueuePackets/QueueBytes allowance, never extra.
+	// Stream destinations coalesce packets into batches of up to 64 KiB, so
+	// a few slots suffice and bound the extra copy buffers per destination.
 	slots := min(r.cfg.QueuePackets, 1024, (64<<20)/r.bufferSize())
+	if scheme(ep.URI) != "udp" {
+		slots = min(slots, streamSlots)
+	}
 	o := urihandler.Options{QueueCapacity: slots, MaxBufferSize: r.bufferSize(), CreateFIFO: ep.CreateFIFO, DialTimeout: r.cfg.ConnectTimeout}
 	switch ep.FileMode {
 	case Append:
