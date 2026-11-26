@@ -13,12 +13,21 @@ leases; urifan supplies fan-out, packet assembly, membership and failure policy.
 
 ## Status and scope
 
-This is a **README-first design draft, not implemented software**. Examples show
-proposed CLI syntax, not commands available today. Agreed behavior is described
-below; recommendations not yet explicitly approved remain marked **proposed**.
-The owner's ownership/license and single-agent choices are recorded below;
-Go 1.24.7 remains tentative. Approval of this document would not itself authorize
-remote changes, publishing or deployment.
+**Implemented.** The library (`github.com/Version2beta/urifan`) and CLI
+(`cmd/urifan`) cover the whole README scope: files, FIFOs, TCP, Unix stream
+sockets and UDP; source and destination listeners; source continuation; bounded
+per-destination and global buffering; structured events; graceful and aborting
+shutdown. Every "proposed" policy below was adopted as written unless
+[Resolved decisions](#resolved-decisions) says otherwise. The design record in
+the sections that follow now describes implemented behavior.
+
+- **Tested:** macOS (darwin/arm64) with Go 1.27.2, using real loopback/filesystem
+  transports (`go test -race ./...`). See [PROGRESS.md](PROGRESS.md) for the
+  mapping from each acceptance goal to its test, and [BENCHMARKS.md](BENCHMARKS.md).
+- **Not verified:** Linux at runtime, and the declared minimum Go 1.24.7. Linux
+  is a supported target in code (urihandler has Linux FIFO support), but it is
+  not runtime-qualified.
+- **License:** MIT, see [LICENSE](LICENSE).
 
 The old TCP/Zig comparison remains in `../tcpfan-experiment` and on GitHub as
 `Version2beta/tcpfan-experiment`. It is a separate experiment, not this project's
@@ -47,13 +56,12 @@ The library is the primary forwarding engine. It must support:
 - Structured events identifying connection changes and unexpected failures.
 
 The CLI configures this engine; it must not implement a separate forwarding policy.
-The CLI binary is named `urifan`. Exact Go signatures, module path and CLI flag
-grammar remain to be finalized. The implementer should propose the public API and
-CLI grammar together in this README before implementation, preserving example
-compatibility where practical; private architecture does not need approval.
-Library use must not require starting the CLI or accepting library-written logs.
+The CLI binary is named `urifan`; the module path is
+`github.com/Version2beta/urifan`. See [Go API](#go-api) and
+[CLI reference](#cli-reference). The README examples work unchanged. The
+library never prints and never requires the CLI.
 
-Proposed examples:
+Examples:
 
 ```sh
 # Accept a TCP source; forward to a file and every accepted destination client.
@@ -101,7 +109,7 @@ endpoint that is not ready.
 
 ### Startup and filesystem policy
 
-**Proposed startup policy:** validate configuration before opening resources, then
+**Adopted startup policy:** validate configuration before opening resources, then
 prepare configured direct destinations and bind destination listeners before
 starting the source. Fail startup if a configured direct destination cannot open,
 and close resources already acquired rather than silently omit that destination.
@@ -112,14 +120,14 @@ it inactive and prepare it independently without delaying startup or forwarding.
 A fatal FIFO preparation error, rather than mere reader absence, is reported as
 an unexpected endpoint failure.
 
-**Proposed connection-establishment deadline:** 10 seconds, configurable, for
+**Adopted connection-establishment deadline:** 10 seconds, configurable, for
 outgoing TCP/Unix connections. Waiting for listener clients or a FIFO reader is
 normal inactivity, not a connection timeout. Configured listener bind failures
 fail startup.
 
 Creating missing FIFOs requires an explicit option; Unix listeners may create
 their socket node at the requested path. Never replace an existing filesystem
-object. Caller-owned paths must never be automatically unlinked. **Proposed:**
+object. Caller-owned paths must never be automatically unlinked. **Adopted:**
 retain urihandler's current policy of leaving created FIFO/socket paths in place;
 creation does not silently authorize deletion. Automatic removal of owned paths
 would require an explicit documented option and ownership-safe cleanup.
@@ -147,7 +155,7 @@ There is no historical replay to a replacement source or destination. Continuati
 means concatenation, not authentication that successive clients represent the same
 producer. Deployments must control access to listener addresses as appropriate.
 
-**Proposed source policies:**
+**Adopted source policies:**
 
 - Reject additional source connections while one is active.
 - Final EOF from a directly opened finite source drains destinations and completes
@@ -180,13 +188,13 @@ Agreed rules:
 - An individual client failure does not close its destination listener.
 - Log unexpected destination failure; requested closure is normal operation.
 
-**Proposed packet-boundary rule:** membership is captured when a packet starts
+**Adopted packet-boundary rule:** membership is captured when a packet starts
 assembly, or when a UDP datagram is admitted. A newly activated destination starts
 with the next packet, not an existing partial packet or another connection's
 queue. This makes “future data only” precise without pretending to know when bytes
 physically reached a kernel buffer.
 
-**Proposed:** when there are no active destinations, consume and discard source
+**Adopted:** when there are no active destinations, consume and discard source
 data without retaining it for later clients. No automatic destination reconnection
 or retry. A listener can still accept a new, distinct client after one fails.
 
@@ -213,8 +221,8 @@ packet, measured from its first byte. Flush a partial packet at final EOF or
 graceful termination. A source connection gap is not final EOF, but does not
 suspend the timer. Cancellation may abandon incomplete data.
 
-**Proposed defaults:** `packet-size = 1200` bytes and partial flush interval
-`10 ms`. These values are proposals, not previously approved performance goals.
+**Adopted defaults:** `packet-size = 1200` bytes and partial flush interval
+`10 ms`. These defaults are not performance goals.
 
 `packet-size` counts payload bytes, excluding IP/UDP headers. It is not an MTU,
 path-MTU discovery mechanism or a universal protection against IP fragmentation.
@@ -228,14 +236,14 @@ path-MTU discovery mechanism or a universal protection against IP fragmentation.
   cannot recover their boundaries without an explicitly selected framing format.
 - Never silently split, truncate, merge or repacketize an incoming UDP datagram.
 
-**Proposed configuration model:** the source `packet-size` controls stream
+**Adopted configuration model:** the source `packet-size` controls stream
 assembly; an optional destination-specific `packet-size` sets a UDP payload
 ceiling. Without an override, preserve incoming UDP sizes up to urihandler's
-supported 65,507-byte send limit. Thus the proposed 1,200-byte stream default does
+supported 65,507-byte send limit. Thus the 1,200-byte stream default does
 not automatically reject larger received datagrams. Known incompatible settings
 should fail validation before opening endpoints.
 
-A runtime oversized packet cannot silently become several datagrams. **Proposed
+A runtime oversized packet cannot silently become several datagrams. **Adopted
 policy:** close/remove only the incompatible destination, emit an explicit error
 event, and continue forwarding to healthy destinations. Do not report successful
 forwarding to the removed destination. IP fragmentation or a lower network limit
@@ -249,25 +257,34 @@ The forwarding loop must not wait for a slow destination's queue to become free.
 When its allowance is exceeded, close that destination rather than growing memory
 or stalling other destinations.
 
-**Proposed queue defaults:** 256 packets and 4 MiB per active destination,
+**Adopted queue defaults:** 256 packets and 4 MiB per active destination,
 whichever limit is reached first. Packet assembly, urihandler queues and in-flight
 I/O must be accounted for separately; these are not a claim of a 4 MiB total
 process bound.
 
-**Proposed destination limit:** 256 active destinations; reject additional accepted
+**Adopted destination limit:** 256 active destinations; reject additional accepted
 clients without disturbing existing destinations. Configured direct destinations
 count toward the same limit; reject an impossible static configuration before
 opening endpoints. Listeners without clients are not active destinations, but
 listener count, pending establishment and other preparation resources also need
 finite bounds.
 
-Retained packet storage also needs a configurable global limit. **Proposed pressure
+Retained packet storage also needs a configurable global limit. **Adopted pressure
 policy:** evict destinations retaining the oldest outstanding data until admission
-can proceed, rather than stop reading for a slow destination. Exact accounting,
-the default global limit, pending-connection limits, tie-breaking and behavior
-when in-flight I/O prevents immediate reclamation remain unresolved. Cancellation
-never permits early reuse of storage. No whole-process memory bound is claimed
-until these rules cover queues, assembly, leases and transport allocations.
+can proceed, rather than stop reading for a slow destination. How this is
+resolved: packet storage is counted by allocation capacity (including the
+packet being assembled), with a 64 MiB default (`MaxRetainedBytes`). The victim
+is the destination holding the oldest outstanding packet; ties go to the lowest
+connection ID. If the remaining excess is storage still pinned by destinations
+that were already removed (their interrupted I/O has not returned yet),
+admission waits up to 1 second for it to be reclaimed, so a healthy destination
+is not evicted for it. If no destination can be evicted to make room, every live
+destination is removed with `ErrStoragePressure`, so no destination silently
+misses a packet. Cancellation never permits early reuse of storage. These
+allocations sit outside the retained-storage limit and are bounded separately:
+urihandler's 64 KiB input buffer, the stream copy buffers used for coalesced
+writes (at most 4 × 64 KiB per stream destination) and kernel socket buffers.
+No whole-process memory bound is claimed.
 
 Packets may share immutable byte storage across destinations. Each destination
 holds its own lease. Release storage only after every destination finishes using
@@ -281,12 +298,12 @@ a prefix of a packet; removing it cannot retract already-written bytes.
 
 ## Shutdown and observability
 
-**Proposed lifecycle:** graceful stop ends admission, stops accepting connections,
+**Adopted lifecycle:** graceful stop ends admission, stops accepting connections,
 flushes an assembled partial packet to its existing recipients, drains accepted
 output and closes owned resources. Cancellation aborts queued work and interrupts
 owned I/O where supported. Neither mode may reclaim storage still in use.
 Completion observation reports cleanup and errors; requesting stop is not the same
-as waiting for completion. **Proposed graceful-shutdown deadline:** 5 seconds,
+as waiting for completion. **Adopted graceful-shutdown deadline:** 5 seconds,
 configurable. At expiry, cancel remaining work and report a shutdown timeout.
 The deadline bounds graceful draining, not guaranteed termination of an OS-stuck
 operation; callers can observe a timeout without unsafe buffer reclamation.
@@ -298,14 +315,14 @@ endpoint, connection and reason. Explicit shutdown is not an unexpected failure.
 A socket close can be detected only through the underlying transport; an idle or
 UDP receiver disappearing is not automatically observable.
 
-**Proposed closure classification:** explicit shutdown/removal, normal finite-source
+**Adopted closure classification:** explicit shutdown/removal, normal finite-source
 EOF, source-listener peer EOF and FIFO writer-session EOF are normal. A destination
 peer going away during forwarding is unexpected, even if it closes cleanly;
 source read errors, output errors, oversize removal and backlog eviction are also
 unexpected. Idle destination closure may remain undetected until I/O; do not add
 an undocumented heartbeat or infer receiver health from successful UDP sends.
 
-**Proposed event policy:** delivery uses bounded storage and cannot block forwarding
+**Adopted event policy:** delivery uses bounded storage and cannot block forwarding
 on a stalled consumer. Individual events may be dropped under overload, but expose
 an explicit cumulative lost-event count independently of the same full event queue.
 The CLI reports overflow as a warning when logging can resume. Thus unexpected
@@ -313,7 +330,7 @@ failures are logged under normal operation, not guaranteed individually under
 sustained diagnostic overload. Retain aggregate failure status separately so lost
 events cannot hide an unsuccessful run.
 
-**Proposed CLI outcome:** return nonzero for startup errors, fatal source errors,
+**Adopted CLI outcome:** return nonzero for startup errors, fatal source errors,
 shutdown timeout or any unexpected destination loss, even if healthy destinations
 continue until normal completion. A source-listener connection error is reported
 but does not itself terminate the listener or force a failed final result if the
@@ -350,59 +367,168 @@ destination counts, including a slow destination. No numerical performance targe
 or comparison result is established by this draft. Kernel-stuck I/O, arbitrary
 callback termination and remote delivery cannot be inferred from local tests.
 
+## Go API
+
+```go
+import "github.com/Version2beta/urifan"
+
+r, err := urifan.New(urifan.Config{
+    Source: urifan.Endpoint{URI: "tcp://127.0.0.1:9000", Mode: urifan.Listen},
+    Destinations: []urifan.Endpoint{
+        {URI: "file:///tmp/capture.bin"},
+        {URI: "tcp://127.0.0.1:9001", Mode: urifan.Listen},
+        {URI: "udp://127.0.0.1:5001", MaxDatagram: 1400},
+    },
+    PacketSize: 1200,
+})
+if err != nil { /* errors.Is(err, urifan.ErrConfig) */ }
+if err := r.Start(ctx); err != nil { /* errors.Is(err, urifan.ErrStartup) */ }
+go func() { for ev := range r.Events() { log.Println(ev) } }()
+// ... later
+r.Stop()                         // graceful; r.Cancel() aborts
+err = r.Wait(context.Background())
+```
+
+- `Endpoint{URI, Mode, FileMode, CreateFIFO, MaxDatagram}`. `Mode` is `Open`
+  (the default: read/write a file or FIFO, connect TCP/Unix, bind a UDP source,
+  send to a UDP destination) or `Listen` (TCP/Unix only). `FileMode` is
+  `Exclusive` (the default), `Append` or `Truncate`, and applies to file
+  destinations only. `CreateFIFO` permits creating a missing FIFO.
+  `MaxDatagram` is a UDP destination's payload ceiling (default 65507).
+- `Config` fields and defaults: `PacketSize` 1200, `FlushInterval` 10ms,
+  `QueuePackets` 256, `QueueBytes` 4 MiB, `MaxDestinations` 256,
+  `MaxRetainedBytes` 64 MiB, `MaxListeners` 64, `MaxPending` 64 (FIFO
+  destinations awaiting a reader), `ConnectTimeout` 10s, `ShutdownTimeout` 5s,
+  `EventBuffer` 1024. Zero selects the default; negative values are invalid.
+  `Config.Validate()` checks a configuration without opening anything.
+- `New(cfg)` validates only. `Start(ctx)` opens direct destinations, binds
+  destination listeners, prepares FIFO destinations in the background, then
+  opens or binds the source. If startup fails, everything acquired is closed.
+  Cancelling `ctx` later aborts the relay.
+- `Stop()` requests graceful completion and `Cancel()` aborts; neither waits.
+  `Done()` closes after every owned resource is cleaned up. `Wait(ctx)` returns
+  the outcome: nil, or a joined error that works with `errors.Is` for
+  `ErrSourceFailed`, `ErrDestinationLost`, `ErrBacklogExceeded`,
+  `ErrStoragePressure`, `ErrPacketTooLarge`, `ErrListenerFailed`,
+  `ErrFIFOPreparation`, `ErrShutdownTimeout`, `ErrStartup` and
+  `context.Canceled`. The outcome is recorded separately from events, so it
+  stays accurate when events are lost.
+- `Run(ctx, cfg)` combines New, Start and Wait; cancelling `ctx` requests a
+  graceful stop.
+- `Events()` is a bounded channel of `Event{Time, Kind, Endpoint, Conn, Addr,
+  Remote, Err, Unexpected}`, closed after `Done`. When it is full, events are
+  dropped and counted by `LostEvents()`. Event kinds: `ListenerReady`,
+  `SourceOpened`, `SourceConnected`, `SourceDisconnected`, `SourceRejected`,
+  `SourceEOF`, `SourceFailed`, `DestinationAdded`, `DestinationRemoved`,
+  `DestinationRejected`, `DestinationFailed`, `ListenerFailed`, `PacketDropped`,
+  `ShutdownTimedOut`.
+- `SourceAddr()` and `DestinationAddrs()` report bound addresses (useful with
+  port 0). `Stats()` reports source bytes, packets, active and lost
+  destinations, pressure evictions, current and peak retained storage, and lost
+  events.
+
+## CLI reference
+
+```text
+urifan [options] SOURCE DESTINATION...
+
+Source (exactly one):
+  --source URI | --connect-source URI   open directly (file/FIFO read, tcp/unix connect, udp bind)
+  --listen-source URI                   tcp/unix listener; one active source connection at a time
+Destinations (one or more):
+  --destination URI | --connect-destination URI
+  --listen-destination URI              each accepted client is an independent destination
+Endpoint modifiers (apply to the endpoint immediately before them):
+  --append  --truncate  --create-fifo  --max-datagram N
+Options:
+  --packet-size N  --flush-interval D  --queue-packets N  --queue-bytes SIZE
+  --max-destinations N  --max-retained SIZE  --max-listeners N  --max-pending N
+  --connect-timeout D  --shutdown-timeout D  --event-buffer N  --quiet  --help  --version
+```
+
+Flags accept `--flag value` or `--flag=value`. SIZE is a byte count with an
+optional binary K/M/G (or KiB/MiB/GiB) suffix. D uses Go duration syntax.
+Diagnostics go to stderr, one line per event. Bound addresses are printed as
+`urifan: listening <uri> on <addr>`. After lost events the CLI prints
+`warning: N events lost`. The first SIGINT/SIGTERM requests a graceful stop;
+a second one aborts.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Success (normal client absence and requested shutdown are not failures) |
+| 1 | Runtime failure: any unexpected destination loss, a fatal source error, a destination listener failure or a FIFO preparation failure |
+| 2 | Usage or configuration error (nothing was opened) |
+| 3 | Startup failure (an endpoint could not be opened or bound) |
+| 4 | Graceful shutdown timed out |
+| 130 | Aborted by a second interrupt |
+
+## Resolved decisions
+
+The decisions below fill the gaps left by the design. Each one's
+alternatives and rationale are in [PROGRESS.md](PROGRESS.md#decisions).
+
+- **API and CLI:** as above. The URI never decides between dial and listen;
+  separate flags or `Mode` do. Endpoint options are given as positional
+  modifier flags, never as URI query parameters.
+- **Backlog accounting:** `QueuePackets` and `QueueBytes` cover every packet
+  urifan holds for a destination: queued, handed to urihandler, and being
+  written. Bytes are counted by allocation capacity.
+- **Coalesced stream writes:** a stream destination writes several queued
+  packets with one write of up to 64 KiB. Payload order is unchanged and
+  stream outputs have no packet boundaries. UDP destinations still send one
+  datagram per packet.
+- **Retained-storage pressure:** see
+  [Buffering](#buffering-ownership-and-backpressure) (64 MiB default,
+  oldest-first eviction, lowest connection ID wins ties, a bounded 1 s wait
+  to reclaim storage still pinned by destinations already removed).
+- **Limits:** 64 listeners and 64 concurrent FIFO destination preparations by
+  default. Outgoing TCP/Unix connections happen synchronously during startup,
+  so only one is pending at a time. Accepted clients are activated or rejected
+  immediately, with no pending state.
+- **Destination listener failure** is reported as unexpected and makes the run
+  fail (exit 1), but forwarding continues to the remaining destinations. Only
+  failure of the *source* listener is fatal.
+- **Cancellation outcome:** `Cancel` (or a second CLI interrupt) makes `Wait`
+  return `context.Canceled`, and the CLI exits 130.
+- **Extra source connections** are accepted and then closed at once (reported
+  as `SourceRejected`). The listener cannot refuse them at the kernel level.
+- **Go baseline:** `go 1.24.7` is declared in go.mod but has not been verified
+  on that toolchain. **Platforms:** macOS is tested; Linux is untested.
+- **License/copyright:** MIT, Copyright (c) 2026 M. Robert Martin.
+
 ## Dependency, compatibility and ownership
 
-The authoritative integration candidate is the local `../urihandler` checkout,
-revision `941401e062cd93280e8de869651aa22078df3f27`. The revision exists locally;
-its suitability for every urifan promise still needs source/API inspection and
-integration checks. In particular, source-session continuation and fan-out policy
-belong in urifan, not assumed urihandler behavior.
-
-Pin dependency provenance explicitly, using a local module replacement for this
-unpublished source during development. The shared urihandler import path alone
-may fetch a different, older implementation. Do not obtain that implementation or
-install/upgrade dependencies silently; new dependency acquisition requires owner
-authorization. No transport capability is validated merely by this README.
+urihandler comes from the local `../urihandler` checkout at revision
+`941401e062cd93280e8de869651aa22078df3f27`, via
+`replace github.com/EnvelopeInc/urihandler => ../urihandler` in go.mod. The
+shared import path alone could fetch a different, older implementation. No
+other dependency is used: only the standard library plus urihandler.
+Source-session continuation, fan-out, membership, assembly and failure policy
+are implemented in urifan. FIFO source sessions reopen the FIFO after each
+writer EOF, and the stream outputs urihandler already provides are used as-is.
 
 - **Owner:** the requesting project owner, not an implementation agent.
-- **License:** MIT, as selected by the owner. Include the license text when creating
-  the implementation; the module path/copyright attribution still need specification.
-- **Go baseline:** 1.24.7 proposed by the owner, pending confirmation and actual
-  build/test evidence on that toolchain. A newer local Go does not prove the minimum.
-- **Platforms:** not yet selected. Linux/macOS are candidates consistent with the
-  local urihandler project; do not claim either is runtime-qualified without tests.
-- **CLI binary:** `urifan`; module path remains to be selected.
+- **License:** MIT (see LICENSE).
+- **Go:** declares 1.24.7; built and tested with Go 1.27.2 only.
+- **Platforms:** macOS tested; Linux untested.
+- **CLI binary:** `urifan`; module `github.com/Version2beta/urifan`.
 
 ## Development and delivery
 
-The owner requests **single-agent work**. Do not launch implementation or review
-agents, or a paid unattended controller. This is an execution constraint, not a
-limitation on the runtime library's concurrency. No delegated review is implied
-by the acceptance goals. Dependency installation, commits, remote changes and
-publishing require applicable separate authorization.
+Built by a single agent in one invocation: the library, CLI, all transports,
+real transport tests and informational benchmarks. Commits are local only;
+nothing was pushed or published.
 
-**Proposed delivery boundary:** implement and evaluate the entire agreed README
-scope in one invocation, including the library, CLI, all agreed transports, real
-transport tests and informational benchmarks. Internal milestones are not partial
-delivery gates. Benchmarks have no required performance threshold in this draft.
-This documentation request does not itself authorize starting implementation.
+```sh
+go build ./... && go vet ./...
+go test -race ./...
+go test -bench . -run '^$' ./...
+```
 
-## Remaining decisions and exclusions
+## Exclusions
 
-The core purpose and owner-selected ownership/license/work mode are recorded here.
-The operational recommendations now appear in their relevant sections instead of
-an implementation questionnaire. Sections marked **proposed** still need explicit
-confirmation; recording a recommendation is not approval on the owner's behalf.
-
-The remaining genuinely unspecified details are:
-
-- Global retained-memory limit/accounting and safe pressure behavior, plus limits
-  for listeners, pending connections and endpoint preparation.
-- Public Go API, module path, exact CLI grammar and per-endpoint overrides.
-- Supported operating systems, confirmation of minimum Go 1.24.7 and copyright
-  attribution for the MIT license.
-
-Optional stream framing to preserve UDP boundaries is not yet agreed scope.
-Media parsing, routing by payload, automatic reconnect/replay, UDP recipient
-registration, TLS/authentication, durable delivery and remote publication are not
-part of the current proposal.
+Optional stream framing that would preserve UDP boundaries is not in scope.
+Neither are media parsing, payload routing, automatic reconnect/replay, UDP
+recipient registration, TLS/authentication, durable delivery or remote
+publication. Tests cannot establish kernel-stuck I/O behavior, termination of
+arbitrary callbacks or remote delivery.
