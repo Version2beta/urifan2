@@ -270,6 +270,13 @@ func parseSize(v string) (int64, error) {
 	return n * mult, nil
 }
 
+func prefixed(err error) string {
+	if s := err.Error(); strings.HasPrefix(s, "urifan: ") {
+		return s
+	}
+	return "urifan: " + err.Error()
+}
+
 // Main runs the CLI. Each value received on interrupts escalates: the first
 // requests a graceful stop, the second aborts.
 func Main(args []string, stderr io.Writer, interrupts <-chan os.Signal) int {
@@ -283,7 +290,7 @@ func Main(args []string, stderr io.Writer, interrupts <-chan os.Signal) int {
 		return ExitOK
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "urifan: %v\n", err)
+		fmt.Fprintln(stderr, prefixed(err))
 		var u usageError
 		if errors.As(err, &u) {
 			fmt.Fprintln(stderr, "run 'urifan --help' for usage")
@@ -292,7 +299,7 @@ func Main(args []string, stderr io.Writer, interrupts <-chan os.Signal) int {
 	}
 	r, err := urifan.New(cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "urifan: %v\n", err)
+		fmt.Fprintln(stderr, prefixed(err))
 		return ExitUsage
 	}
 	logDone := make(chan struct{})
@@ -326,7 +333,7 @@ func Main(args []string, stderr io.Writer, interrupts <-chan os.Signal) int {
 	}()
 	if err := r.Start(context.Background()); err != nil {
 		<-logDone
-		fmt.Fprintf(stderr, "urifan: %v\n", err)
+		fmt.Fprintln(stderr, err)
 		return ExitStartup
 	}
 	go func() {
@@ -336,8 +343,10 @@ func Main(args []string, stderr io.Writer, interrupts <-chan os.Signal) int {
 			case <-interrupts:
 				count++
 				if count == 1 {
+					fmt.Fprintln(stderr, "urifan: stopping gracefully (interrupt again to abort)")
 					r.Stop()
 				} else {
+					fmt.Fprintln(stderr, "urifan: aborting")
 					r.Cancel()
 				}
 			case <-r.Done():
